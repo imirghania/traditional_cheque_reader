@@ -9,7 +9,7 @@ Changes from v1:
     - Pydantic validators enforce coordinate validity
 """
 
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import List, Optional
 from beanie import Document, Link
 from pydantic import BaseModel, Field, model_validator

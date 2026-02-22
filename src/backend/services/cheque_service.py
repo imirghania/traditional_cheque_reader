@@ -1,29 +1,79 @@
 """
-ChequeService: Orchestrates template management and the full OCR pipeline.
+ChequeService  —  v3
+====================
 
-Changes from v1:
-    - Templates now belong to a Bank
-    - Annotation coordinates are relative [0,1]; converted to pixels before OCR
-    - process_cheque() now returns bank name + bank_id in result
-    - save_template() accepts bank_id and bank_name
-    - list_templates() supports optional bank filtering
+Orchestrates the complete cheque ingestion and OCR pipeline with three
+new subsystems wired in:
+
+    ┌─────────────────────────────────────────────────────────────────────┐
+    │ 1. DocumentPreprocessor  → extract / deskew / orient uploaded image │
+    │ 2. StorageBackend        → persist processed image (local / S3 / …) │
+    │ 3. OCR Registry          → select engine by name (tesseract / easy) │
+    └─────────────────────────────────────────────────────────────────────┘
+
+Template-upload flow
+--------------------
+    raw bytes → [Preprocessor] → processed PIL image
+            → [Storage.save()] → canonical path stored in MongoDB
+            → [EmbeddingService] → embedding stored in MongoDB
+
+Inference flow
+--------------
+    raw bytes → [Preprocessor] → processed PIL image (temp path)
+                → [EmbeddingService] → query embedding
+                → cosine-similarity match across templates
+                → for each annotation:
+                    crop relative region from processed image
+                    [OCREngine.extract_text()] → field text
+                → return structured result dict
 """
 
+from __future__ import annotations
+
+import io
 import logging
 import time
+from pathlib import Path
 from typing import Optional
 
-from beanie import PydanticObjectId
+import numpy as np
 from PIL import Image
+from beanie import PydanticObjectId
 
 from src.backend.config import settings
 from src.backend.ml.embedding_service import EmbeddingService
 from src.backend.models.cheque_template import Annotation, Bank, ChequeTemplate
-from src.backend.ocr.image_utils import (crop_annotation_region,
-                                        preprocess_for_ocr)
-from src.backend.ocr.ocr_engine import BaseOCREngine, get_ocr_engine
+from src.backend.ocr.image_utils import crop_annotation_region, preprocess_for_ocr
+from src.backend.ocr.registry import get_ocr_engine
+from src.backend.services.document_preprocessor import (
+    DocumentPreprocessor, PreprocessResult)
+from src.backend.storage import get_storage
+from src.backend.storage.base import BaseStorage
 
 logger = logging.getLogger(__name__)
+
+
+# ─── Singletons ───────────────────────────────────────────────────────────────
+
+def _build_preprocessor() -> DocumentPreprocessor:
+    return DocumentPreprocessor(
+        min_doc_area_ratio=settings.PREPROCESS_MIN_AREA_RATIO,
+        max_skew_deg=settings.PREPROCESS_MAX_SKEW_DEG,
+        enable_osd=settings.PREPROCESS_ENABLE_OSD,
+    )
+
+
+def _build_storage() -> BaseStorage:
+    backend_cls = get_storage(settings.STORAGE_BACKEND)
+    if settings.STORAGE_BACKEND == "s3":
+        return backend_cls(
+            bucket=settings.S3_BUCKET,
+            region=settings.S3_REGION,
+            prefix=settings.S3_PREFIX,
+            endpoint_url=settings.S3_ENDPOINT_URL or None,
+        )
+    # local (default)
+    return backend_cls()
 
 
 class ChequeService:
@@ -31,16 +81,138 @@ class ChequeService:
 
     def __init__(self) -> None:
         self.embedding_service = EmbeddingService.get_instance()
-        self._ocr_engine: Optional[BaseOCREngine] = None
+        self._preprocessor: Optional[DocumentPreprocessor] = None
+        self._storage: Optional[BaseStorage] = None
+        self._ocr = None  # lazy
+
+    # ── Lazy properties ───────────────────────────────────────────────────────
 
     @property
-    def ocr_engine(self) -> BaseOCREngine:
-        """Lazy-load OCR engine (heavy initialization on first use)."""
-        if self._ocr_engine is None:
-            self._ocr_engine = get_ocr_engine(settings.OCR_ENGINE)
-        return self._ocr_engine
+    def preprocessor(self) -> DocumentPreprocessor:
+        if self._preprocessor is None:
+            self._preprocessor = _build_preprocessor()
+            logger.info(
+                f"[ChequeService] Preprocessor ready "
+                f"(enabled={settings.PREPROCESS_ENABLED})"
+            )
+        return self._preprocessor
 
-    # ─── Template Management ──────────────────────────────────────────────────
+    @property
+    def storage(self) -> BaseStorage:
+        if self._storage is None:
+            self._storage = _build_storage()
+            logger.info(
+                f"[ChequeService] Storage backend: {self._storage.name!r}"
+            )
+        return self._storage
+
+    @property
+    def ocr_engine(self):
+        """Instantiate OCR engine on first use."""
+        if self._ocr is None:
+            engine_cls = get_ocr_engine(settings.OCR_ENGINE)
+            self._ocr = engine_cls()
+            logger.info(
+                f"[ChequeService] OCR engine: {self._ocr.name!r}"
+            )
+        return self._ocr
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Preprocessing helper
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def _preprocess(self, image: Image.Image) -> tuple[Image.Image, PreprocessResult]:
+        """
+        Conditionally run the DocumentPreprocessor pipeline.
+
+        If PREPROCESS_ENABLED=False, returns the original image unmodified
+        (useful for perfectly clean scans or unit tests).
+        """
+        if not settings.PREPROCESS_ENABLED:
+            logger.debug("[ChequeService] Preprocessing disabled; skipping")
+            result = PreprocessResult(
+                image=image,
+                original_size=image.size,
+                processed_size=image.size,
+                steps=["[SKIP] Preprocessing disabled via PREPROCESS_ENABLED=False"],
+            )
+            return image, result
+
+        result = self.preprocessor.process(image)
+        return result.image, result
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Template management
+    # ──────────────────────────────────────────────────────────────────────────
+
+    async def ingest_template_bytes(
+        self,
+        file_bytes: bytes,
+        filename: str,
+        bank: Bank,
+    ) -> ChequeTemplate:
+        """
+        Full template ingestion pipeline:
+
+            raw_bytes
+                → PIL image
+                → [DocumentPreprocessor] → clean image
+                → [Storage.save()] → canonical path
+                → [EmbeddingService] → embedding vector
+                → ChequeTemplate (MongoDB insert)
+
+        Parameters
+        ----------
+        file_bytes : bytes   Raw bytes from the multipart upload.
+        filename   : str     Original filename (used as storage key basename).
+        bank       : Bank    Parent Bank document.
+
+        Returns
+        -------
+        ChequeTemplate  The newly created, fully embedded template document.
+        """
+        logger.info(
+            f"[ChequeService] Ingesting template '{filename}' "
+            f"for bank '{bank.name}'"
+        )
+
+        # 1. Decode
+        raw_image = Image.open(io.BytesIO(file_bytes)).convert("RGB")
+        logger.debug(f"[ChequeService] Raw size: {raw_image.size}")
+
+        # 2. Preprocess
+        processed_image, prep_result = self._preprocess(raw_image)
+        logger.info(
+            f"[ChequeService] Preprocessing steps: {prep_result.steps}"
+        )
+
+        # 3. Encode processed image back to bytes for storage
+        buf = io.BytesIO()
+        processed_image.save(buf, format="JPEG", quality=95)
+        processed_bytes = buf.getvalue()
+
+        # 4. Persist via storage backend
+        storage_path = f"{settings.TEMPLATES_DIR}/{bank.name}/{filename}"
+        saved_path = await self.storage.save(processed_bytes, storage_path)
+        logger.info(f"[ChequeService] Saved to storage: {saved_path}")
+
+        # 5. Generate embedding from the PROCESSED image
+        embedding = self.embedding_service.generate_embedding_from_pil(
+            processed_image
+        )
+
+        # 6. Persist to MongoDB
+        template = ChequeTemplate(
+            image_filename=filename,
+            image_path=saved_path,
+            bank_id=bank,
+            bank_name=bank.name,
+            annotations=[],
+            embedding_vector=embedding,
+        )
+        await template.insert()
+        logger.info(f"[ChequeService] Template stored: id={template.id}")
+        return template
 
     async def save_template(
         self,
@@ -49,29 +221,11 @@ class ChequeService:
         bank: Bank,
     ) -> ChequeTemplate:
         """
-        Persist a new cheque template linked to the given bank.
-        Generates and stores a Siamese embedding.
-
-        Args:
-            image_filename: Basename of the image file
-            image_path: Full path to the image on disk
-            bank: Bank document this template belongs to
+        Legacy path: called when the file has already been saved to disk
+        (e.g. re-indexing existing images).  Reads bytes → runs pipeline.
         """
-        logger.info(f"Saving template '{image_filename}' for bank '{bank.name}'")
-
-        embedding = self.embedding_service.generate_embedding(image_path)
-
-        template = ChequeTemplate(
-            image_filename=image_filename,
-            image_path=image_path,
-            bank_id=bank,          # Beanie Link[Bank]
-            bank_name=bank.name,   # Denormalized for fast reads
-            annotations=[],
-            embedding_vector=embedding,
-        )
-        await template.insert()
-        logger.info(f"Template saved: id={template.id}, bank='{bank.name}'")
-        return template
+        file_bytes = Path(image_path).read_bytes()
+        return await self.ingest_template_bytes(file_bytes, image_filename, bank)
 
     async def update_annotations(
         self,
@@ -83,7 +237,6 @@ class ChequeService:
         if not template:
             logger.warning(f"Template not found: {template_id}")
             return None
-
         template.annotations = annotations
         await template.save()
         logger.info(
@@ -92,37 +245,34 @@ class ChequeService:
         return template
 
     async def list_templates(
-        self,
-        bank_id: Optional[str] = None,
+        self, bank_id: Optional[str] = None
     ) -> list[ChequeTemplate]:
-        """
-        Return all templates, optionally filtered by bank.
-
-        Args:
-            bank_id: If provided, return only templates for this bank.
-                    If None, return ALL templates (cross-bank matching).
-        """
         if bank_id:
+            bank_name = await self._resolve_bank_name(bank_id)
             return await ChequeTemplate.find(
-                ChequeTemplate.bank_name == await self._resolve_bank_name(bank_id)
+                ChequeTemplate.bank_name == bank_name
             ).to_list()
         return await ChequeTemplate.find_all().to_list()
 
     async def get_template(self, template_id: str) -> Optional[ChequeTemplate]:
-        """Fetch a single template by ObjectId string."""
         return await ChequeTemplate.get(PydanticObjectId(template_id))
 
     async def delete_template(self, template_id: str) -> bool:
-        """Delete a template record (does NOT delete the image file)."""
         template = await ChequeTemplate.get(PydanticObjectId(template_id))
         if not template:
             return False
+        # Optionally delete from storage backend
+        try:
+            await self.storage.delete(template.image_path)
+        except Exception as exc:
+            logger.warning(
+                f"Could not delete image from storage: {exc}"
+            )
         await template.delete()
         logger.info(f"Template deleted: {template_id}")
         return True
 
     async def list_templates_for_bank(self, bank_id: str) -> list[ChequeTemplate]:
-        """Return all templates belonging to a specific bank."""
         bank = await Bank.get(PydanticObjectId(bank_id))
         if not bank:
             return []
@@ -130,7 +280,9 @@ class ChequeService:
             ChequeTemplate.bank_name == bank.name
         ).to_list()
 
-    # ─── Core Processing Pipeline ─────────────────────────────────────────────
+    # ──────────────────────────────────────────────────────────────────────────
+    # Core inference pipeline
+    # ──────────────────────────────────────────────────────────────────────────
 
     async def process_cheque(
         self,
@@ -139,55 +291,59 @@ class ChequeService:
         bank_id: Optional[str] = None,
     ) -> dict:
         """
-        Full end-to-end cheque processing pipeline.
+        End-to-end inference pipeline.
 
-        Steps:
-            1. Generate Siamese embedding for uploaded cheque
-            2. Load candidate templates (all banks, or filtered)
-            3. Cosine similarity match → best template
-            4. Retrieve matched template + bank info
-            5. For each annotation:
-                a. Convert relative coords → pixel coords
-                b. Crop region from input image
-                c. Preprocess crop
-                d. Run OCR
-            6. Return structured result
+        1.  Load raw image from disk (temp upload path)
+        2.  [DocumentPreprocessor]  →  clean, upright cheque image
+        3.  [EmbeddingService]      →  128-dim query embedding
+        4.  Cosine-similarity match against all (or bank-scoped) templates
+        5.  For each matched annotation:
+                a. Convert relative coords → pixel coords on PROCESSED image
+                b. Crop region
+                c. preprocess_for_ocr (grayscale + scale + sharpen)
+                d. [OCREngine.extract_text()] → field string
+        6.  Return structured result dict
 
-        Args:
-            image_path: Path to the uploaded cheque image
-            similarity_threshold: Minimum cosine similarity [0,1]
-            bank_id: Optional — restrict matching to a single bank
-
-        Returns:
-            {
-                "matched_template_id": str,
-                "matched_template_filename": str,
-                "matched_bank_id": str,
-                "matched_bank_name": str,
-                "similarity_score": float,
-                "extracted_fields": {"payee_name": "...", "amount": "...", ...},
-                "processing_time_ms": float
-            }
+        Returns
+        -------
+        dict with keys:
+            matched_template_id, matched_template_filename,
+            matched_bank_id, matched_bank_name,
+            similarity_score, extracted_fields,
+            preprocessing_steps, processing_time_ms,
+            [error]  — present only on failure
         """
-        start = time.time()
+        t0 = time.perf_counter()
+        logger.info(f"[ChequeService] Inference start: {image_path}")
 
-        logger.info(f"Processing cheque: {image_path}")
+        # ── 1. Load raw image ─────────────────────────────────────────────────
+        raw_image = Image.open(image_path).convert("RGB")
 
-        # ── Step 1: Generate query embedding ─────────────────────────────────
-        query_embedding = self.embedding_service.generate_embedding(image_path)
+        # ── 2. Preprocess ─────────────────────────────────────────────────────
+        processed_image, prep_result = self._preprocess(raw_image)
+        img_w, img_h = processed_image.size
+        logger.info(
+            f"[ChequeService] Preprocessed: "
+            f"{raw_image.size} → {processed_image.size} | "
+            f"steps={prep_result.steps}"
+        )
 
-        # ── Step 2: Load candidate templates ─────────────────────────────────
+        # ── 3. Generate embedding ─────────────────────────────────────────────
+        query_embedding = self.embedding_service.generate_embedding_from_pil(
+            processed_image
+        )
+
+        # ── 4. Load candidate templates ───────────────────────────────────────
         templates = await self.list_templates(bank_id=bank_id)
         if not templates:
             return {
                 "error": (
-                    "No annotated templates found in database. "
-                    "Please upload and annotate cheque templates first."
+                    "No templates found. Upload and annotate cheque templates first."
                 ),
                 "extracted_fields": {},
+                "preprocessing_steps": prep_result.steps,
             }
 
-        # Build lightweight dicts for matching (avoid serializing full docs)
         template_dicts = [
             {
                 "id": str(t.id),
@@ -199,83 +355,85 @@ class ChequeService:
                 "embedding_vector": t.embedding_vector,
             }
             for t in templates
-            if t.embedding_vector  # Skip templates without embeddings
+            if t.embedding_vector
         ]
 
         if not template_dicts:
             return {
-                "error": "No templates have embeddings yet. Re-upload templates.",
+                "error": "No templates have embeddings. Re-upload templates.",
                 "extracted_fields": {},
+                "preprocessing_steps": prep_result.steps,
             }
 
-        # ── Step 3: Find best match ───────────────────────────────────────────
+        # ── 5. Cosine similarity match ────────────────────────────────────────
         best_match = self.embedding_service.find_best_match(
             query_embedding, template_dicts, threshold=similarity_threshold
         )
         if best_match is None:
             return {
                 "error": (
-                    f"No template matched above similarity threshold "
-                    f"{similarity_threshold:.2f}. "
-                    "Try lowering the threshold or adding more templates."
+                    f"No template matched above threshold {similarity_threshold:.2f}. "
+                    "Lower threshold or add more templates."
                 ),
                 "extracted_fields": {},
+                "preprocessing_steps": prep_result.steps,
             }
 
         score = best_match.get("similarity_score", 0.0)
         logger.info(
-            f"Matched: '{best_match['image_filename']}' "
-            f"(bank='{best_match['bank_name']}', score={score:.4f})"
+            f"[ChequeService] Match: '{best_match['image_filename']}' "
+            f"bank='{best_match['bank_name']}' score={score:.4f}"
         )
 
-        # ── Step 4: Load input image ──────────────────────────────────────────
-        input_image = Image.open(image_path).convert("RGB")
-        img_width, img_height = input_image.size
-        logger.debug(f"Input image size: {img_width}×{img_height}")
+        # ── 6. Crop + OCR each annotation ────────────────────────────────────
+        # Convert PIL image to numpy RGB array once for OCR engine
 
-        # ── Step 5: Crop regions + OCR ────────────────────────────────────────
         annotations: list[Annotation] = best_match["annotations"]
         extracted_fields: dict[str, str] = {}
 
         for ann in annotations:
             try:
-                # crop_annotation_region handles relative→pixel conversion internally
-                cropped = crop_annotation_region(input_image, ann)
-                preprocessed = preprocess_for_ocr(cropped)
-                text = self.ocr_engine.extract_text(preprocessed)
+                # crop_annotation_region works on PIL; uses relative→pixel internally
+                cropped_pil = crop_annotation_region(processed_image, ann)
+                preprocessed_pil = preprocess_for_ocr(cropped_pil)
+
+                # Convert preprocessed PIL to numpy for OCR engine
+                ocr_array = np.array(preprocessed_pil)
+
+                text = self.ocr_engine.extract_text(ocr_array)
                 extracted_fields[ann.field_name] = text
 
-                # Log the pixel conversion for traceability
-                x0, y0, x1, y1 = ann.to_pixels(img_width, img_height)
+                px = ann.to_pixels(img_w, img_h)
                 logger.debug(
                     f"  OCR '{ann.field_name}': "
                     f"rel=({ann.x_min:.3f},{ann.y_min:.3f},"
                     f"{ann.x_max:.3f},{ann.y_max:.3f}) "
-                    f"→ px=({x0},{y0},{x1},{y1}) "
-                    f"→ '{text}'"
+                    f"→ px={px} → {text!r}"
                 )
             except Exception as exc:
                 logger.error(
-                    f"OCR failed for field '{ann.field_name}': {exc}", exc_info=True
+                    f"OCR failed for '{ann.field_name}': {exc}", exc_info=True
                 )
                 extracted_fields[ann.field_name] = ""
 
-        elapsed_ms = (time.time() - start) * 1000
+        elapsed_ms = (time.perf_counter() - t0) * 1000
 
         return {
-            "matched_template_id": best_match["id"],
+            "matched_template_id":       best_match["id"],
             "matched_template_filename": best_match["image_filename"],
-            "matched_bank_id": best_match["bank_id"],
-            "matched_bank_name": best_match["bank_name"],
-            "similarity_score": round(score, 4),
-            "extracted_fields": extracted_fields,
-            "processing_time_ms": round(elapsed_ms, 2),
+            "matched_bank_id":           best_match["bank_id"],
+            "matched_bank_name":         best_match["bank_name"],
+            "similarity_score":          round(score, 4),
+            "extracted_fields":          extracted_fields,
+            "preprocessing_steps":       prep_result.steps,
+            "preprocessing_skew_deg":    prep_result.skew_angle_deg,
+            "preprocessing_orientation": prep_result.orientation_delta,
+            "processing_time_ms":        round(elapsed_ms, 2),
         }
 
-    # ─── Internal Helpers ─────────────────────────────────────────────────────
+    # ─── Internal helpers ─────────────────────────────────────────────────────
 
     @staticmethod
     async def _resolve_bank_name(bank_id: str) -> str:
-        """Fetch bank name from DB given an ID string."""
         bank = await Bank.get(PydanticObjectId(bank_id))
         return bank.name if bank else ""

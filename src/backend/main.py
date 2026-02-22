@@ -15,7 +15,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from src.backend.database import init_db
-from src.backend.routes import register_routes
+from src.backend.routes.templates import router as templates_router
+from src.backend.routes.processing import router as processing_router
+from src.backend.routes.banks import router as banks_router
 from src.backend.config import settings
 
 # ─── Logging Setup ──────────────────────────────────────────────────────────
@@ -62,7 +64,9 @@ app.add_middleware(
 app.mount("/data", StaticFiles(directory="data"), name="data")
 
 # ─── Routers ─────────────────────────────────────────────────────────────────
-register_routes(app)
+app.include_router(banks_router)
+app.include_router(templates_router)
+app.include_router(processing_router)
 
 
 @app.get("/", tags=["Health"])
@@ -71,19 +75,26 @@ async def root():
     return {
         "status": "running",
         "service": "Bank Cheque OCR System",
-        "version": "1.0.0",
+        "version": "3.0.0",
         "docs": "/docs",
     }
 
 
 @app.get("/health", tags=["Health"])
 async def health():
-    """Detailed health check."""
+    """Detailed health check including all configured subsystems."""
     import torch
+    from src.backend.ocr.registry import list_engines
+    from src.backend.storage.registry import list_backends
+
     return {
         "status": "healthy",
         "mongo_db": settings.MONGO_DB_NAME,
         "ocr_engine": settings.OCR_ENGINE,
+        "ocr_engines_available": list_engines(),
+        "storage_backend": settings.STORAGE_BACKEND,
+        "storage_backends_available": list_backends(),
+        "preprocessing_enabled": settings.PREPROCESS_ENABLED,
         "cuda_available": torch.cuda.is_available(),
         "embedding_dim": settings.EMBEDDING_DIM,
     }

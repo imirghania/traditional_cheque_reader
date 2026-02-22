@@ -16,21 +16,23 @@ Pillow
 
 # OCR
 pytesseract
-easyocr
+easyocr          # Optional; install only if OCR_ENGINE=easyocr
 
-# OpenCV
+# OpenCV (headless to avoid GUI deps in containers)
 opencv-python-headless
 
 # Frontend
 streamlit
-streamlit-drawable-canvas
 requests
 
 # Config & Utilities
 python-dotenv
 pydantic
 pydantic-settings
-aiofiles
+aiofiles         # Async file I/O for LocalStorage
+
+# AWS S3 (optional; install only if STORAGE_BACKEND=s3)
+boto3
 
 # Logging
 loguru

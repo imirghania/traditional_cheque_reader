@@ -189,7 +189,7 @@ dependencies = [
     { name = "requests" },
     { name = "scikit-learn" },
     { name = "streamlit" },
-    { name = "streamlit-drawable-canvas" },
+    { name = "streamlit-drawable-canvas-fix" },
     { name = "torch" },
     { name = "torchvision" },
     { name = "types-requests" },
@@ -215,7 +215,7 @@ requires-dist = [
     { name = "requests", specifier = ">=2.32.5" },
     { name = "scikit-learn", specifier = ">=1.8.0" },
     { name = "streamlit", specifier = ">=1.54.0" },
-    { name = "streamlit-drawable-canvas", specifier = ">=0.9.3" },
+    { name = "streamlit-drawable-canvas-fix", specifier = ">=0.9.8" },
     { name = "torch", specifier = "==2.6" },
     { name = "torchvision", specifier = ">=0.21.0" },
     { name = "types-requests", specifier = ">=2.32.4.20260107" },
@@ -1715,17 +1715,17 @@ wheels = [
 ]
 
 [[package]]
-name = "streamlit-drawable-canvas"
-version = "0.9.3"
+name = "streamlit-drawable-canvas-fix"
+version = "0.9.8"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
     { name = "pillow" },
     { name = "streamlit" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/07/fe/69768e7391587b97ef5c503c263bdf960e21f20c02c6b17427a8963af0c6/streamlit-drawable-canvas-0.9.3.tar.gz", hash = "sha256:a31e581bfd63545ecbca71bc3286c09f0542e4199109d33f56392345996802f5", size = 1158330, upload-time = "2023-06-05T17:16:20.755Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cb/7c/f7d1823c4ad01d4ba1bff2651ea2468a934997fed5d5f7819f7119ab4382/streamlit_drawable_canvas_fix-0.9.8.tar.gz", hash = "sha256:7bda602983ee6e74365e70714dac23e0c3334f9f066455ff3eb949916a175078", size = 1158729, upload-time = "2025-11-19T10:46:06.727Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d6/87/bc94460ec77d824735da56fe8e321baf0692595c2a8a90b55f6908a5edc4/streamlit_drawable_canvas-0.9.3-py3-none-any.whl", hash = "sha256:fbb5e29017d359d5438e327ca0a64d0b337a9f2e1f999cd7593baa5bb8a27c25", size = 1169097, upload-time = "2023-06-05T17:16:18.167Z" },
+    { url = "https://files.pythonhosted.org/packages/5b/0c/1d52e24668579e45195125f1c302680f64ce9087ee55dbe5984c63641f8c/streamlit_drawable_canvas_fix-0.9.8-py3-none-any.whl", hash = "sha256:99f3664a29adbf68c41dbb45c3bddd074c91c7a3e6f4af95e880031422b40ca0", size = 1169376, upload-time = "2025-11-19T10:45:59.045Z" },
 ]
 
 [[package]]

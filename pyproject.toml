@@ -22,7 +22,7 @@ dependencies = [
     "requests>=2.32.5",
     "scikit-learn>=1.8.0",
     "streamlit>=1.54.0",
-    "streamlit-drawable-canvas>=0.9.3",
+    "streamlit-drawable-canvas-fix>=0.9.8",
     "torch==2.6",
     "torchvision>=0.21.0",
     "types-requests>=2.32.4.20260107",
