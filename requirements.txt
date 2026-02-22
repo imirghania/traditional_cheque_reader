@@ -1,0 +1,36 @@
+# Web Framework
+fastapi
+uvicorn[standard]
+python-multipart
+
+# Database
+motor
+beanie
+
+# ML / Deep Learning
+torch==2.6
+torchvision
+numpy
+scikit-learn
+Pillow
+
+# OCR
+pytesseract
+easyocr
+
+# OpenCV
+opencv-python-headless
+
+# Frontend
+streamlit
+streamlit-drawable-canvas
+requests
+
+# Config & Utilities
+python-dotenv
+pydantic
+pydantic-settings
+aiofiles
+
+# Logging
+loguru
