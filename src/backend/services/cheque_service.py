@@ -30,23 +30,26 @@ Inference flow
 
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from PIL import Image
 from beanie import PydanticObjectId
+from PIL import Image
 
-from src.backend.config import settings
+from src.backend.core.config import upload_settings, storage_settings, ocr_settings
 from src.backend.ml.embedding_service import EmbeddingService
 from src.backend.models.cheque_template import Annotation, Bank, ChequeTemplate
-from src.backend.ocr.image_utils import crop_annotation_region, preprocess_for_ocr
+from src.backend.ocr.image_utils import (crop_annotation_region,
+                                        preprocess_for_ocr)
 from src.backend.ocr.registry import get_ocr_engine
-from src.backend.services.document_preprocessor import (
-    DocumentPreprocessor, PreprocessResult)
+from src.backend.services.document_preprocessor import (DocumentPreprocessor,
+                                                        PreprocessResult)
 from src.backend.storage import get_storage
 from src.backend.storage.base import BaseStorage
 
@@ -57,33 +60,40 @@ logger = logging.getLogger(__name__)
 
 def _build_preprocessor() -> DocumentPreprocessor:
     return DocumentPreprocessor(
-        min_doc_area_ratio=settings.PREPROCESS_MIN_AREA_RATIO,
-        max_skew_deg=settings.PREPROCESS_MAX_SKEW_DEG,
-        enable_osd=settings.PREPROCESS_ENABLE_OSD,
+        min_doc_area_ratio=ocr_settings.PREPROCESS_MIN_AREA_RATIO,
+        max_skew_deg=ocr_settings.PREPROCESS_MAX_SKEW_DEG,
+        enable_osd=ocr_settings.PREPROCESS_ENABLE_OSD,
     )
 
 
 def _build_storage() -> BaseStorage:
-    backend_cls = get_storage(settings.STORAGE_BACKEND)
-    if settings.STORAGE_BACKEND == "s3":
-        return backend_cls(
-            bucket=settings.S3_BUCKET,
-            region=settings.S3_REGION,
-            prefix=settings.S3_PREFIX,
-            endpoint_url=settings.S3_ENDPOINT_URL or None,
-        )
-    # local (default)
+    backend_cls = get_storage(storage_settings.STORAGE_BACKEND)
+    if storage_settings.settings is not None:
+        return backend_cls(**storage_settings.settings)
     return backend_cls()
 
 
 class ChequeService:
     """Service layer for cheque template management and OCR field extraction."""
+    # Tune via env var; default to CPU count — OCR is CPU-bound and
+    # releases the GIL, so matching physical cores is a reasonable ceiling.
+    _OCR_THREAD_WORKERS = ocr_settings.THREAD_WORKERS or 4
+    _threadpool = ThreadPoolExecutor(
+        max_workers=_OCR_THREAD_WORKERS,
+        thread_name_prefix="ocr-worker",
+    )
 
     def __init__(self) -> None:
         self.embedding_service = EmbeddingService.get_instance()
         self._preprocessor: Optional[DocumentPreprocessor] = None
         self._storage: Optional[BaseStorage] = None
         self._ocr = None  # lazy
+        # Long-lived executor — created once, reused across all requests.
+        self._executor = self.__class__._threadpool
+        logger.info(
+            f"[ChequeService] OCR thread pool ready "
+            f"(workers={self._OCR_THREAD_WORKERS})"
+        )
 
     # ── Lazy properties ───────────────────────────────────────────────────────
 
@@ -93,7 +103,7 @@ class ChequeService:
             self._preprocessor = _build_preprocessor()
             logger.info(
                 f"[ChequeService] Preprocessor ready "
-                f"(enabled={settings.PREPROCESS_ENABLED})"
+                f"(enabled={ocr_settings.PREPROCESS_ENABLED})"
             )
         return self._preprocessor
 
@@ -110,7 +120,7 @@ class ChequeService:
     def ocr_engine(self):
         """Instantiate OCR engine on first use."""
         if self._ocr is None:
-            engine_cls = get_ocr_engine(settings.OCR_ENGINE)
+            engine_cls = get_ocr_engine(ocr_settings.OCR_ENGINE)
             self._ocr = engine_cls()
             logger.info(
                 f"[ChequeService] OCR engine: {self._ocr.name!r}"
@@ -128,7 +138,7 @@ class ChequeService:
         If PREPROCESS_ENABLED=False, returns the original image unmodified
         (useful for perfectly clean scans or unit tests).
         """
-        if not settings.PREPROCESS_ENABLED:
+        if not ocr_settings.PREPROCESS_ENABLED:
             logger.debug("[ChequeService] Preprocessing disabled; skipping")
             result = PreprocessResult(
                 image=image,
@@ -192,7 +202,7 @@ class ChequeService:
         processed_bytes = buf.getvalue()
 
         # 4. Persist via storage backend
-        storage_path = f"{settings.TEMPLATES_DIR}/{bank.name}/{filename}"
+        storage_path = f"{upload_settings.TEMPLATES_DIR}/{bank.name}/{filename}"
         saved_path = await self.storage.save(processed_bytes, storage_path)
         logger.info(f"[ChequeService] Saved to storage: {saved_path}")
 
@@ -290,29 +300,6 @@ class ChequeService:
         similarity_threshold: float = 0.5,
         bank_id: Optional[str] = None,
     ) -> dict:
-        """
-        End-to-end inference pipeline.
-
-        1.  Load raw image from disk (temp upload path)
-        2.  [DocumentPreprocessor]  →  clean, upright cheque image
-        3.  [EmbeddingService]      →  128-dim query embedding
-        4.  Cosine-similarity match against all (or bank-scoped) templates
-        5.  For each matched annotation:
-                a. Convert relative coords → pixel coords on PROCESSED image
-                b. Crop region
-                c. preprocess_for_ocr (grayscale + scale + sharpen)
-                d. [OCREngine.extract_text()] → field string
-        6.  Return structured result dict
-
-        Returns
-        -------
-        dict with keys:
-            matched_template_id, matched_template_filename,
-            matched_bank_id, matched_bank_name,
-            similarity_score, extracted_fields,
-            preprocessing_steps, processing_time_ms,
-            [error]  — present only on failure
-        """
         t0 = time.perf_counter()
         logger.info(f"[ChequeService] Inference start: {image_path}")
 
@@ -327,12 +314,12 @@ class ChequeService:
             f"{raw_image.size} → {processed_image.size} | "
             f"steps={prep_result.steps}"
         )
-
-        # ── 3. Generate embedding ─────────────────────────────────────────────
+        
+        # ── 3. Generate embedding ────────────────────────────────────────
         query_embedding = self.embedding_service.generate_embedding_from_pil(
             processed_image
         )
-
+        
         # ── 4. Load candidate templates ───────────────────────────────────────
         templates = await self.list_templates(bank_id=bank_id)
         if not templates:
@@ -365,10 +352,11 @@ class ChequeService:
                 "preprocessing_steps": prep_result.steps,
             }
 
+        
         # ── 5. Cosine similarity match ────────────────────────────────────────
         best_match = self.embedding_service.find_best_match(
             query_embedding, template_dicts, threshold=similarity_threshold
-        )
+        ) #ignore
         if best_match is None:
             return {
                 "error": (
@@ -385,23 +373,15 @@ class ChequeService:
             f"bank='{best_match['bank_name']}' score={score:.4f}"
         )
 
-        # ── 6. Crop + OCR each annotation ────────────────────────────────────
-        # Convert PIL image to numpy RGB array once for OCR engine
-
+        # ── 6. Crop + OCR each annotation — parallel ──────────────────────────
         annotations: list[Annotation] = best_match["annotations"]
-        extracted_fields: dict[str, str] = {}
 
-        for ann in annotations:
+        def _process_annotation(ann: Annotation) -> tuple[str, str]:
             try:
-                # crop_annotation_region works on PIL; uses relative→pixel internally
-                cropped_pil = crop_annotation_region(processed_image, ann)
+                cropped_pil     = crop_annotation_region(processed_image, ann)
                 preprocessed_pil = preprocess_for_ocr(cropped_pil)
-
-                # Convert preprocessed PIL to numpy for OCR engine
-                ocr_array = np.array(preprocessed_pil)
-
-                text = self.ocr_engine.extract_text(ocr_array)
-                extracted_fields[ann.field_name] = text
+                ocr_array       = np.array(preprocessed_pil)
+                text            = self.ocr_engine.extract_text(ocr_array)
 
                 px = ann.to_pixels(img_w, img_h)
                 logger.debug(
@@ -410,11 +390,18 @@ class ChequeService:
                     f"{ann.x_max:.3f},{ann.y_max:.3f}) "
                     f"→ px={px} → {text!r}"
                 )
+                return ann.field_name, text
             except Exception as exc:
-                logger.error(
-                    f"OCR failed for '{ann.field_name}': {exc}", exc_info=True
-                )
-                extracted_fields[ann.field_name] = ""
+                logger.error(f"OCR failed for '{ann.field_name}': {exc}", exc_info=True)
+                return ann.field_name, ""
+
+        loop = asyncio.get_running_loop()
+        tasks = [
+            loop.run_in_executor(self._executor, _process_annotation, ann)
+            for ann in annotations
+        ]
+        results: list[tuple[str, str]] = await asyncio.gather(*tasks)
+        extracted_fields: dict[str, str] = dict(results)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000
 
@@ -430,9 +417,15 @@ class ChequeService:
             "preprocessing_orientation": prep_result.orientation_delta,
             "processing_time_ms":        round(elapsed_ms, 2),
         }
+    
+    @classmethod
+    def shutdown(cls) -> None:
+        """Call this on application shutdown to drain in-flight OCR tasks."""
+        logger.info("[ChequeService] Shutting down OCR thread pool...")
+        cls._threadpool.shutdown(wait=True)
+        logger.info("[ChequeService] OCR thread pool shut down.")
 
     # ─── Internal helpers ─────────────────────────────────────────────────────
-
     @staticmethod
     async def _resolve_bank_name(bank_id: str) -> str:
         bank = await Bank.get(PydanticObjectId(bank_id))

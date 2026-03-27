@@ -3,8 +3,8 @@ Siamese Network Training Script
 ================================
 
 Trains the network to learn embeddings that:
-  - Pull same-bank cheque images CLOSER in embedding space
-  - Push different-bank cheque images APART
+    - Pull same-bank cheque images CLOSER in embedding space
+    - Push different-bank cheque images APART
 
 Data Structure Expected:
     training/
@@ -42,14 +42,14 @@ from itertools import combinations
 
 import torch
 from torch.utils.data import Dataset, DataLoader
-from torchvision import transforms
+from torchvision import transforms # type: ignore
 from PIL import Image
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.backend.ml.siamese_network import SiameseNetwork, ContrastiveLoss
-from src.backend.config import settings
+from src.backend.core.config import ml_settings
 
 # ─── Config ──────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -66,7 +66,7 @@ EPOCHS = 30
 BATCH_SIZE = 16
 LEARNING_RATE = 1e-4
 MARGIN = 1.0
-EMBEDDING_DIM = settings.EMBEDDING_DIM
+EMBEDDING_DIM = ml_settings.EMBEDDING_DIM
 NUM_WORKERS = 2
 PAIRS_PER_CLASS = 20  # Positive pairs per class to generate
 

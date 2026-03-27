@@ -67,19 +67,17 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 from pathlib import Path
-from typing import Optional
 
 import requests
 import streamlit as st
-from PIL import Image, ImageDraw
+from PIL import Image
+
+from src.frontend.utils import api, image_utils, session, styles
 
 logger = logging.getLogger(__name__)
 
 # ─── Constants ────────────────────────────────────────────────────────────────
-
-API_BASE = "http://localhost:8000"
 
 # Canvas display width (px). Height is computed from image aspect ratio.
 # Must be wide enough to show cheque detail but fit in the Streamlit column.
@@ -100,12 +98,6 @@ PRESET_FIELDS = [
     "signature",
 ]
 
-# Color palette for annotation overlays (one per field, cycling)
-BOX_COLORS = [
-    "#e53935", "#00897b", "#1e88e5", "#8e24aa",
-    "#f4511e", "#039be5", "#43a047", "#d81b60",
-    "#6d4c41", "#00acc1", "#7cb342", "#fb8c00",
-]
 
 # ─── Page setup ───────────────────────────────────────────────────────────────
 
@@ -116,321 +108,10 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-st.markdown("""
-<style>
-/* ── Global cards ─────────────────────────────────────────────────── */
-.main-header {
-    background: linear-gradient(135deg, #1a237e 0%, #283593 100%);
-    padding: 1.5rem 2rem; border-radius: 12px;
-    margin-bottom: 1.5rem; color: white;
-}
-.bank-card {
-    background: white; padding: 1rem; border-radius: 8px;
-    border-left: 5px solid #1a237e; margin-bottom: 0.75rem;
-    box-shadow: 0 1px 4px rgba(0,0,0,0.12);
-}
-.info-badge {
-    display: inline-block; background: #e3f2fd; color: #1565c0;
-    padding: 0.2rem 0.6rem; border-radius: 12px; font-size: 0.8rem;
-    font-weight: 600; margin: 0.15rem;
-}
-.success-card {
-    background: #e8f5e9; padding: 1rem; border-radius: 8px;
-    border-left: 4px solid #2e7d32; margin-bottom: 1rem;
-}
-.warn-card {
-    background: #fff8e1; padding: 0.75rem; border-radius: 8px;
-    border-left: 4px solid #f9a825; margin-bottom: 0.75rem;
-    font-size: 0.88rem;
-}
-.coord-mono {
-    background: #263238; color: #80cbc4; padding: 0.6rem 0.9rem;
-    border-radius: 6px; font-family: monospace; font-size: 0.82rem;
-    line-height: 1.6; margin-top: 0.3rem;
-}
-
-/* ── Annotation table ─────────────────────────────────────────────── */
-.ann-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
-.ann-table th {
-    background: #1a237e; color: white; padding: 0.45rem 0.7rem;
-    text-align: left; font-weight: 600;
-}
-.ann-table td { padding: 0.4rem 0.7rem; border-bottom: 1px solid #e0e0e0; }
-.ann-table tr:nth-child(even) td { background: #f5f5f5; }
-.ann-table tr:hover td { background: #e8eaf6; }
-.color-dot {
-    display: inline-block; width: 12px; height: 12px;
-    border-radius: 50%; margin-right: 6px; vertical-align: middle;
-}
-
-/* ── Canvas instruction strip ─────────────────────────────────────── */
-.canvas-instructions {
-    background: #f3f4f6; border: 1px solid #d1d5db;
-    padding: 0.6rem 1rem; border-radius: 8px;
-    font-size: 0.84rem; margin-bottom: 0.5rem; color: #374151;
-}
-.canvas-instructions kbd {
-    background: white; border: 1px solid #9ca3af;
-    border-radius: 4px; padding: 1px 5px; font-size: 0.8rem;
-}
-
-/* ── Step header ──────────────────────────────────────────────────── */
-.step-header {
-    background: #f8f9ff; border-left: 4px solid #3949ab;
-    padding: 0.6rem 1rem; border-radius: 0 8px 8px 0;
-    margin: 1.2rem 0 0.8rem; font-weight: 600; color: #1a237e;
-}
-</style>
-""", unsafe_allow_html=True)
+st.markdown(styles.CSS, unsafe_allow_html=True)
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# Utility: coordinate math
-# ═══════════════════════════════════════════════════════════════════════════════
-
-def canvas_rect_to_relative(
-    obj: dict,
-    canvas_w: int,
-    canvas_h: int,
-    img_w: int,
-    img_h: int,
-) -> Optional[dict[str, float]]:
-    """
-    Convert a single Fabric.js rect object from the canvas JSON into relative
-    [0, 1] coordinates mapped onto the actual image.
-
-    Fabric.js stores rects with:
-        left, top      – top-left corner in canvas pixels
-        width, height  – dimensions in canvas pixels (before any transform)
-        scaleX, scaleY – additional scale factors applied by the transform tool
-                        (default 1.0 if the rect was only drawn, not resized)
-        angle          – rotation; we ignore rotated boxes (warn instead)
-
-    Returns None if the rect is degenerate (zero area, out of bounds).
-    """
-    try:
-        left   = float(obj.get("left",   0))
-        top    = float(obj.get("top",    0))
-        width  = float(obj.get("width",  0)) * float(obj.get("scaleX", 1))
-        height = float(obj.get("height", 0)) * float(obj.get("scaleY", 1))
-        angle  = float(obj.get("angle",  0))
-
-        if abs(angle) > 1.0:
-            # Rotated rects produce non-axis-aligned bboxes – warn but continue
-            # by using the bounding box of the rotated rect
-            rad = math.radians(angle)
-            cos_a, sin_a = abs(math.cos(rad)), abs(math.sin(rad))
-            bbox_w = width * cos_a + height * sin_a
-            bbox_h = width * sin_a + height * cos_a
-            cx = left + width / 2
-            cy = top  + height / 2
-            left   = cx - bbox_w / 2
-            top    = cy - bbox_h / 2
-            width  = bbox_w
-            height = bbox_h
-
-        if width <= 2 or height <= 2:
-            return None  # Degenerate / accidental click
-
-        # Scale factors: canvas → actual image pixels
-        sx = img_w / canvas_w
-        sy = img_h / canvas_h
-
-        x_min_px = left         * sx
-        y_min_px = top          * sy
-        x_max_px = (left + width)  * sx
-        y_max_px = (top  + height) * sy
-
-        def clamp(v: float) -> float:
-            return round(max(0.0, min(1.0, v)), 6)
-
-        x_min_rel = clamp(x_min_px / img_w)
-        y_min_rel = clamp(y_min_px / img_h)
-        x_max_rel = clamp(x_max_px / img_w)
-        y_max_rel = clamp(y_max_px / img_h)
-
-        if x_max_rel <= x_min_rel or y_max_rel <= y_min_rel:
-            return None  # Zero-area after clamping
-
-        return {
-            "x_min": x_min_rel,
-            "y_min": y_min_rel,
-            "x_max": x_max_rel,
-            "y_max": y_max_rel,
-        }
-    except Exception as exc:
-        logger.warning(f"[canvas_rect_to_relative] Failed on obj {obj}: {exc}")
-        return None
-
-
-def draw_relative_annotations(
-    image: Image.Image,
-    annotations: list[dict],
-    alpha: int = 40,
-) -> Image.Image:
-    """
-    Overlay filled+outlined bounding boxes on a PIL image using relative coords.
-    Returns a new RGB image; original is not mutated.
-    """
-    img = image.copy().convert("RGBA")
-    overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-    w, h = img.size
-
-    for i, ann in enumerate(annotations):
-        color_hex = BOX_COLORS[i % len(BOX_COLORS)]
-        r, g, b = int(color_hex[1:3], 16), int(color_hex[3:5], 16), int(color_hex[5:7], 16)
-
-        x0 = int(ann["x_min"] * w)
-        y0 = int(ann["y_min"] * h)
-        x1 = int(ann["x_max"] * w)
-        y1 = int(ann["y_max"] * h)
-
-        # Filled rect with transparency
-        draw.rectangle([x0, y0, x1, y1], fill=(r, g, b, alpha))
-        # Solid border
-        draw.rectangle([x0, y0, x1, y1], outline=(r, g, b, 230), width=3)
-
-        # Label background + text
-        label = ann.get("field_name", "?")
-        label_x = x0 + 4
-        label_y = max(0, y0 - 20)
-        text_w = min(len(label) * 8 + 8, w - label_x)
-        draw.rectangle(
-            [label_x, label_y, label_x + text_w, label_y + 18],
-            fill=(r, g, b, 210),
-        )
-        draw.text((label_x + 4, label_y + 2), label, fill=(255, 255, 255, 255))
-
-    composited = Image.alpha_composite(img, overlay)
-    return composited.convert("RGB")
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# API helpers
-# ═══════════════════════════════════════════════════════════════════════════════
-
-def api_get(endpoint: str) -> Optional[dict | list]:
-    try:
-        r = requests.get(f"{API_BASE}{endpoint}", timeout=30)
-        r.raise_for_status()
-        return r.json()
-    except requests.exceptions.ConnectionError:
-        st.error("❌ API offline. Start: `uvicorn backend.main:app --reload`")
-        return None
-    except Exception as exc:
-        st.error(f"API error [{endpoint}]: {exc}")
-        return None
-
-
-def api_post_json(endpoint: str, data: dict) -> Optional[dict]:
-    try:
-        r = requests.post(f"{API_BASE}{endpoint}", json=data, timeout=30)
-        r.raise_for_status()
-        return r.json()
-    except Exception as exc:
-        st.error(f"API POST error [{endpoint}]: {exc}")
-        return None
-
-
-def api_post_file(
-    endpoint: str,
-    file_bytes: bytes,
-    filename: str,
-    params: dict | None = None,
-) -> Optional[dict]:
-    try:
-        r = requests.post(
-            f"{API_BASE}{endpoint}",
-            files={"file": (filename, file_bytes, "image/jpeg")},
-            params=params or {},
-            timeout=120,
-        )
-        r.raise_for_status()
-        return r.json()
-    except requests.exceptions.ConnectionError:
-        st.error("❌ API offline.")
-        return None
-    except Exception as exc:
-        st.error(f"API upload error: {exc}")
-        return None
-
-
-def api_delete(endpoint: str, params: dict | None = None) -> bool:
-    try:
-        r = requests.delete(f"{API_BASE}{endpoint}", params=params or {}, timeout=15)
-        return r.status_code in (200, 204)
-    except Exception:
-        return False
-
-
-def fetch_banks() -> list[dict]:
-    data = api_get("/banks/")
-    return data if isinstance(data, list) else []
-
-
-def fetch_bank_images(bank_id: str) -> list[str]:
-    data = api_get(f"/banks/{bank_id}/images")
-    return data if isinstance(data, list) else []
-
-
-def fetch_bank_templates(bank_id: str) -> list[dict]:
-    data = api_get(f"/banks/{bank_id}/templates")
-    return data if isinstance(data, list) else []
-
-
-def pil_from_bank_image(bank: dict, filename: str) -> Optional[Image.Image]:
-    img_path = Path(bank["directory"]) / filename
-    try:
-        return Image.open(img_path).convert("RGB")
-    except Exception:
-        return None
-
-
-def pil_from_path(path: str) -> Optional[Image.Image]:
-    try:
-        return Image.open(path).convert("RGB")
-    except Exception:
-        return None
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# Session-state helpers
-# ═══════════════════════════════════════════════════════════════════════════════
-
-def _init_session_defaults():
-    defaults = {
-        "active_bank": None,
-        "sidebar_bank_idx": 0,
-        # Template Manager state
-        "tmpl_template_id": None,
-        "tmpl_image": None,          # PIL Image (PROCESSED by preprocessor)
-        "tmpl_image_filename": None,
-        "tmpl_annotations": [],      # list of {"field_name", "x_min", ...}
-        "tmpl_last_bank": None,
-        "tmpl_canvas_key": 0,        # increment to force canvas reset
-        "tmpl_pending_rects": [],    # raw canvas rects waiting for field names
-        "tmpl_mode": "rect",         # "rect" | "transform"
-        # Pending field-name assignment
-        "pending_name_idx": None,    # index into tmpl_pending_rects to name next
-    }
-    for k, v in defaults.items():
-        if k not in st.session_state:
-            st.session_state[k] = v
-
-
-_init_session_defaults()
-
-
-def reset_template_state():
-    """Clear all template-manager state (call when bank or image changes)."""
-    st.session_state.tmpl_template_id  = None
-    st.session_state.tmpl_image        = None
-    st.session_state.tmpl_image_filename = None
-    st.session_state.tmpl_annotations  = []
-    st.session_state.tmpl_pending_rects = []
-    st.session_state.tmpl_canvas_key   += 1
-    st.session_state.pending_name_idx  = None
+session.init_session_defaults()
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -450,7 +131,7 @@ with st.sidebar:
 
     st.markdown("---")
     st.markdown("### API Status")
-    health = api_get("/health")
+    health = api.get("/health")
     if health:
         st.success("✅ Connected")
         col_a, col_b = st.columns(2)
@@ -464,7 +145,7 @@ with st.sidebar:
 
     st.markdown("---")
     st.markdown("### Active Bank")
-    banks = fetch_banks()
+    banks = api.fetch_banks()
 
     if banks:
         bank_names = [b["name"] for b in banks]
@@ -478,7 +159,7 @@ with st.sidebar:
         new_active = banks[sel_idx]
         if st.session_state.active_bank != new_active:
             st.session_state.active_bank = new_active
-            reset_template_state()
+            session.reset_template_state()
     else:
         st.info("No banks yet. Create one →")
         st.session_state.active_bank = None
@@ -541,16 +222,17 @@ elif page == "🏦 Manage Banks":
         new_name = st.text_input("Bank name", placeholder="e.g. HSBC, Barclays, NatWest")
         if st.button("Create Bank", type="primary"):
             if new_name.strip():
-                result = api_post_json("/banks/", {"name": new_name.strip()})
+                result = api.post_json("/banks/", {"name": new_name.strip()})
                 if result:
                     st.success(f"✅ Bank **{result['name']}** created!")
                     st.caption(f"Directory: `{result['directory']}`")
+                    st.session_state.active_bank = result
                     st.rerun()
             else:
                 st.warning("Please enter a bank name.")
 
     st.markdown("---")
-    banks = fetch_banks()
+    banks = api.fetch_banks()
     if not banks:
         st.info("No banks yet. Create your first bank above.")
     else:
@@ -571,14 +253,14 @@ elif page == "🏦 Manage Banks":
                         f"**Images on disk:** {bank['image_count']}"
                         f"</div>", unsafe_allow_html=True
                     )
-                    images = fetch_bank_images(bank["id"])
+                    images = api.fetch_bank_images(bank["id"])
                     if images:
                         st.markdown("**Images:** " + " &nbsp; ".join(
                             f'`{n}`' for n in images
                         ), unsafe_allow_html=True)
                 with col_del:
                     if st.button("🗑️ Delete", key=f"del_bank_{bank['id']}"):
-                        if api_delete(f"/banks/{bank['id']}"):
+                        if api.delete(f"/banks/{bank['id']}"):
                             st.success("Deleted.")
                             st.rerun()
 
@@ -619,7 +301,7 @@ elif page == "📋 Template Manager":
 
     # Reset state if bank changed
     if st.session_state.tmpl_last_bank != active_bank["id"]:
-        reset_template_state()
+        session.reset_template_state()
         st.session_state.tmpl_last_bank = active_bank["id"]
 
     # ══════════════════════════════════════════════════════════════════════════
@@ -651,32 +333,39 @@ elif page == "📋 Template Manager":
                         width="stretch")
             with col_btn:
                 st.markdown("**Actions**")
-                if st.button("📤 Upload & Preprocess", type="primary", use_container_width=True,
-                            help="Uploads to API → preprocessor runs → template record created"):
+                if st.button(
+                    "📤 Upload & Preprocess", 
+                    type="primary", 
+                    use_container_width=True,
+                    help="Uploads to API → preprocessor runs → template record created"
+                    ):
                     with st.spinner("Uploading → preprocessing → embedding…"):
                         uploaded.seek(0)
-                        result = api_post_file(
+                        result = api.post_file(
                             "/templates/upload",
                             uploaded.read(),
                             uploaded.name,
                             params={"bank_id": active_bank["id"]},
                         )
-                    if result:
-                        # Load the PROCESSED image stored by the backend
-                        processed_img = pil_from_path(result["image_path"]) or preview_img
-                        reset_template_state()
-                        st.session_state.tmpl_last_bank       = active_bank["id"]
-                        st.session_state.tmpl_template_id     = result["id"]
-                        st.session_state.tmpl_image           = processed_img
-                        st.session_state.tmpl_image_filename  = result["image_filename"]
-                        st.success(
-                            f"✅ Template created (ID: `{result['id']}`). "
-                            f"Proceed to **Step 2** below."
-                        )
-                        st.rerun()
+                        if result:
+                            print(f"Upload result: {result}")
+                            # Load the PROCESSED image stored by the backend
+                            processed_img = image_utils.pil_from_path(
+                                                        result["image_path"]
+                                                        ) or preview_img
+                            session.reset_template_state()
+                            st.session_state.tmpl_last_bank       = active_bank["id"]
+                            st.session_state.tmpl_template_id     = result["id"]
+                            st.session_state.tmpl_image           = processed_img
+                            st.session_state.tmpl_image_filename  = result["image_filename"]
+                            st.success(
+                                f"✅ Template created (ID: `{result['id']}`). "
+                                f"Proceed to **Step 2** below."
+                            )
+                            st.rerun()
 
     else:  # Annotate existing
-        existing_images = fetch_bank_images(active_bank["id"])
+        existing_images = api.fetch_bank_images(active_bank["id"])
         if not existing_images:
             st.info(
                 f"No images in `{active_bank['directory']}`. "
@@ -691,20 +380,20 @@ elif page == "📋 Template Manager":
                 load_btn = st.button("📂 Load Image", type="primary", use_container_width=True)
 
             if selected_img and load_btn:
-                image = pil_from_bank_image(active_bank, selected_img)
+                image = image_utils.pil_from_bank_image(active_bank, selected_img)
                 if not image:
                     st.error(f"Cannot open `{active_bank['directory']}/{selected_img}`")
                 else:
                     # Look for existing template record
-                    templates_data = fetch_bank_templates(active_bank["id"])
+                    templates_data = api.fetch_bank_templates(active_bank["id"])
                     existing_tmpl = next(
                         (t for t in templates_data if t["image_filename"] == selected_img),
                         None,
                     )
                     if existing_tmpl:
                         # Load full template to get annotations
-                        full = api_get(f"/templates/{existing_tmpl['id']}") or {}
-                        reset_template_state()
+                        full = api.get(f"/templates/{existing_tmpl['id']}") or {}
+                        session.reset_template_state()
                         st.session_state.tmpl_last_bank       = active_bank["id"]
                         st.session_state.tmpl_template_id     = existing_tmpl["id"]
                         st.session_state.tmpl_image           = image
@@ -720,15 +409,17 @@ elif page == "📋 Template Manager":
                         with st.spinner("Creating template record…"):
                             img_path = Path(active_bank["directory"]) / selected_img
                             with open(img_path, "rb") as f:
-                                result = api_post_file(
+                                result = api.post_file(
                                     "/templates/upload",
                                     f.read(),
                                     selected_img,
                                     params={"bank_id": active_bank["id"]},
                                 )
                         if result:
-                            processed_img = pil_from_path(result["image_path"]) or image
-                            reset_template_state()
+                            processed_img = image_utils.pil_from_path(
+                                                            result["image_path"]
+                                                            ) or image
+                            session.reset_template_state()
                             st.session_state.tmpl_last_bank       = active_bank["id"]
                             st.session_state.tmpl_template_id     = result["id"]
                             st.session_state.tmpl_image           = processed_img
@@ -739,12 +430,15 @@ elif page == "📋 Template Manager":
     # ══════════════════════════════════════════════════════════════════════════
     # STEP 2 — INTERACTIVE ANNOTATION CANVAS
     # ══════════════════════════════════════════════════════════════════════════
-
-    if not st.session_state.tmpl_template_id or st.session_state.tmpl_image is None:
+    if (
+        (not st.session_state.tmpl_template_id) or 
+        (st.session_state.tmpl_image is None)
+        ):
         st.info("👆 Complete Step 1 to load an image before annotating.")
         st.stop()
 
-    st.markdown('<div class="step-header">Step 2 — Draw Bounding Boxes</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="step-header">Step 2 — Draw Bounding Boxes</div>', unsafe_allow_html=True)
 
     img: Image.Image = st.session_state.tmpl_image
     img_w, img_h = img.width, img.height
@@ -755,12 +449,12 @@ elif page == "📋 Template Manager":
 
     # Compose background: the processed cheque with any confirmed annotations overlaid
     if st.session_state.tmpl_annotations:
-        bg_img = draw_relative_annotations(img, st.session_state.tmpl_annotations)
+        bg_img = image_utils.draw_relative_annotations(img, st.session_state.tmpl_annotations)
     else:
         bg_img = img.copy()
 
     # Resize background for the canvas widget
-    bg_resized = bg_img.resize((canvas_w, canvas_h), Image.LANCZOS)
+    bg_resized = bg_img.resize((canvas_w, canvas_h), Image.Resampling.LANCZOS)
 
     # ── Toolbar row ───────────────────────────────────────────────────────────
     col_mode, col_stroke, col_width, col_spacer, col_clear, col_transform = st.columns(
@@ -781,13 +475,13 @@ elif page == "📋 Template Manager":
         st.markdown("&nbsp;")  # visual spacing
     with col_clear:
         if st.button("🗑️ Clear canvas", use_container_width=True,
-                     help="Removes ALL drawn shapes from the canvas (does not delete saved annotations)"):
+                    help="Removes ALL drawn shapes from the canvas (does not delete saved annotations)"):
             st.session_state.tmpl_canvas_key   += 1
             st.session_state.tmpl_pending_rects = []
             st.rerun()
     with col_transform:
         if st.button("🔄 Reset annotations", use_container_width=True,
-                     help="Clear confirmed annotations and start fresh"):
+                    help="Clear confirmed annotations and start fresh"):
             st.session_state.tmpl_annotations   = []
             st.session_state.tmpl_pending_rects = []
             st.session_state.tmpl_canvas_key   += 1
@@ -849,7 +543,9 @@ elif page == "📋 Template Manager":
     # Convert all canvas rects to relative-coord dicts
     canvas_rects: list[dict] = []
     for obj in raw_objects:
-        rel = canvas_rect_to_relative(obj, canvas_w, canvas_h, img_w, img_h)
+        rel = image_utils.canvas_rect_to_relative(
+            obj, canvas_w, canvas_h, img_w, img_h
+            )
         if rel is not None:
             canvas_rects.append(rel)
 
@@ -876,8 +572,10 @@ elif page == "📋 Template Manager":
     confirmed = st.session_state.tmpl_annotations
 
     if pending:
-        st.markdown('<div class="step-header">Step 3 — Assign Field Names to Drawn Boxes</div>',
-                    unsafe_allow_html=True)
+        st.markdown(
+            '<div class="step-header">Step 3 — Assign Field Names to Drawn Boxes</div>',
+            unsafe_allow_html=True
+            )
         st.markdown(
             f"You have drawn **{len(pending)}** box(es). "
             "Assign a field name to each, then click **Confirm All** to add them to the saved list."
@@ -887,7 +585,7 @@ elif page == "📋 Template Manager":
 
         with col_L:
             for i, rect in enumerate(pending):
-                color = BOX_COLORS[i % len(BOX_COLORS)]
+                color = image_utils.BOX_COLORS[i % len(image_utils.BOX_COLORS)]
                 # Show a compact preview of the pixel bbox
                 px_x0 = int(rect["x_min"] * img_w)
                 px_y0 = int(rect["y_min"] * img_h)
@@ -1021,7 +719,7 @@ elif page == "📋 Template Manager":
             # Build HTML annotation table
             rows_html = ""
             for i, ann in enumerate(confirmed):
-                color = BOX_COLORS[i % len(BOX_COLORS)]
+                color = image_utils.BOX_COLORS[i % len(image_utils.BOX_COLORS)]
                 px_x0 = int(ann["x_min"] * img_w)
                 px_y0 = int(ann["y_min"] * img_h)
                 px_x1 = int(ann["x_max"] * img_w)
@@ -1073,7 +771,7 @@ elif page == "📋 Template Manager":
             # Reload from DB
             if st.button("🔃 Reload from DB", use_container_width=True,
                         help="Discard local changes and reload annotations from MongoDB"):
-                tmpl = api_get(f"/templates/{st.session_state.tmpl_template_id}")
+                tmpl = api.get(f"/templates/{st.session_state.tmpl_template_id}")
                 if tmpl:
                     st.session_state.tmpl_annotations   = tmpl.get("annotations", [])
                     st.session_state.tmpl_pending_rects = []
@@ -1085,7 +783,7 @@ elif page == "📋 Template Manager":
 
             # Save to MongoDB
             if st.button(
-                f"💾 Save to MongoDB",
+                "💾 Save to MongoDB",
                 type="primary",
                 use_container_width=True,
                 help="Send all annotations to the FastAPI backend",
@@ -1096,7 +794,7 @@ elif page == "📋 Template Manager":
                     f"template {st.session_state.tmpl_template_id}: {payload}"
                 )
                 with st.spinner("Saving…"):
-                    result = api_post_json(
+                    result = api.post_json(
                         f"/templates/{st.session_state.tmpl_template_id}/annotate",
                         payload,
                     )
@@ -1116,7 +814,7 @@ elif page == "📋 Template Manager":
 
         # Preview: annotated image
         with st.expander("🖼️ Annotation preview", expanded=True):
-            preview = draw_relative_annotations(img, confirmed)
+            preview = image_utils.draw_relative_annotations(img, confirmed)
             st.image(preview, caption="Annotations overlaid on processed cheque", width="stretch")
 
         # JSON preview
@@ -1126,7 +824,7 @@ elif page == "📋 Template Manager":
     # Bottom: clear everything
     st.markdown("---")
     if st.button("🔄 Clear & Start Over", help="Reset the entire template manager state"):
-        reset_template_state()
+        session.reset_template_state()
         st.rerun()
 
 
@@ -1145,7 +843,7 @@ elif page == "🔍 Process Cheque":
             "Match threshold", 0.1, 1.0, 0.5, 0.05,
             help="Minimum cosine similarity (0 = loose, 1 = strict)"
         )
-        banks_for_filter = fetch_banks()
+        banks_for_filter = api.fetch_banks()
         bank_filter_opts = ["All banks"] + [b["name"] for b in banks_for_filter]
         bank_filter_sel = st.selectbox("Restrict to bank", bank_filter_opts)
         bank_filter_id = None
@@ -1163,7 +861,8 @@ elif page == "🔍 Process Cheque":
 
     if cheque_file:
         preview = Image.open(cheque_file).convert("RGB")
-        st.image(preview, caption="Raw uploaded cheque (preprocessing runs server-side)", width="stretch")
+        st.image(preview, 
+                caption="Raw uploaded cheque (preprocessing runs server-side)", width="stretch")
 
         if st.button("🚀 Run OCR Pipeline", type="primary", use_container_width=True):
             with st.spinner("🔄 Preprocessing → Embedding → Matching → OCR…"):
@@ -1173,8 +872,13 @@ elif page == "🔍 Process Cheque":
                     params["bank_id"] = bank_filter_id
                 try:
                     r = requests.post(
-                        f"{API_BASE}/process/",
-                        files={"file": (cheque_file.name, cheque_file.read(), "image/jpeg")},
+                        f"{api.API_BASE}/process/",
+                        files={"file": (
+                            cheque_file.name, 
+                            cheque_file.read(), 
+                            "image/jpeg"
+                            )
+                            },
                         params=params,
                         timeout=180,
                     )
@@ -1198,7 +902,8 @@ elif page == "🔍 Process Cheque":
                     m1.metric("Bank",       result.get("matched_bank_name", "?"))
                     m2.metric("Template",   (result.get("matched_template_filename") or "?")[:24])
                     m3.metric("Similarity", f"{result.get('similarity_score', 0):.1%}")
-                    m4.metric("Time",       f"{result.get('processing_time_ms', 0):.0f} ms")
+                    m4.metric("Time",       f"{result.get('processing_time_ms', 0
+                            )/1000:.2f} s")
 
                     steps = result.get("preprocessing_steps", [])
                     if steps:
@@ -1224,7 +929,7 @@ elif page == "🔍 Process Cheque":
                                 unsafe_allow_html=True,
                             )
                             c2.text_input(
-                                "", value=fval or "*(not detected)*",
+                                "detection", value=fval or "*(not detected)*",
                                 key=f"res_{fname}", label_visibility="collapsed",
                             )
                     else:
@@ -1248,12 +953,12 @@ elif page == "🔍 Process Cheque":
 elif page == "📊 Templates Gallery":
     st.markdown("## 📊 Templates Gallery")
 
-    banks = fetch_banks()
+    banks = api.fetch_banks()
     if not banks:
         st.info("No banks yet. Go to **🏦 Manage Banks** to create one first.")
         st.stop()
 
-    templates_all = api_get("/templates/") or []
+    templates_all = api.get("/templates/") or []
     col_m1, col_m2 = st.columns(2)
     col_m1.metric("Total Banks",     len(banks))
     col_m2.metric("Total Templates", len(templates_all))
@@ -1282,7 +987,7 @@ elif page == "📊 Templates Gallery":
                         try:
                             img = Image.open(tmpl["image_path"]).convert("RGB")
                             if tmpl.get("annotations"):
-                                display_img = draw_relative_annotations(img, tmpl["annotations"])
+                                display_img = image_utils.draw_relative_annotations(img, tmpl["annotations"])
                             else:
                                 display_img = img
                             st.image(display_img, width="stretch")
@@ -1304,7 +1009,7 @@ elif page == "📊 Templates Gallery":
                                     )
 
                         if st.button("🗑️ Delete template", key=f"del_tmpl_{tmpl['id']}"):
-                            if api_delete(f"/templates/{tmpl['id']}"):
+                            if api.delete(f"/templates/{tmpl['id']}"):
                                 st.rerun()
 
             st.markdown("---")

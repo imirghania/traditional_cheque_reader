@@ -108,7 +108,7 @@ def _ensure_backends_loaded() -> None:
     for finder, module_name, _ in pkgutil.iter_modules(storage_pkg.__path__):
         if module_name in skip:
             continue
-        full_name = f"backend.storage.{module_name}"
+        full_name = f"src.backend.storage.{module_name}"
         try:
             importlib.import_module(full_name)
             logger.debug(f"[Storage Registry] Auto-loaded: {full_name}")

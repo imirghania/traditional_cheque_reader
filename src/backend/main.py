@@ -10,16 +10,21 @@ Run:
 
 import logging
 from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
+from src.backend.core.config import (ml_settings, mongodb_settings, 
+                                    ocr_settings, storage_settings
+                                    )
 from src.backend.database import init_db
-from src.backend.routes.templates import router as templates_router
-from src.backend.routes.processing import router as processing_router
 from src.backend.routes.banks import router as banks_router
-from src.backend.config import settings
-
+from src.backend.routes.processing import router as processing_router
+from src.backend.routes.templates import router as templates_router
+from src.backend.services import cheque_service
+from src.backend.core.logging.logger import setup_logging
+from src.backend.ocr.registry import get_ocr_engine
 # ─── Logging Setup ──────────────────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
@@ -34,8 +39,13 @@ async def lifespan(app: FastAPI):
     """Async lifespan handler for startup and shutdown events."""
     logger.info("Starting up Cheque OCR API...")
     await init_db()
+    setup_logging()
     logger.info("MongoDB initialized.")
+    ocr_engine = get_ocr_engine(ocr_settings.OCR_ENGINE)
+    ocr_engine()  # Instantiate to trigger model load
+    logger.info(f"OCR engine '{ocr_settings.OCR_ENGINE}' initialized.")
     yield
+    cheque_service.ChequeService.shutdown()
     logger.info("Shutting down Cheque OCR API.")
 
 
@@ -84,17 +94,18 @@ async def root():
 async def health():
     """Detailed health check including all configured subsystems."""
     import torch
+
     from src.backend.ocr.registry import list_engines
     from src.backend.storage.registry import list_backends
 
     return {
         "status": "healthy",
-        "mongo_db": settings.MONGO_DB_NAME,
-        "ocr_engine": settings.OCR_ENGINE,
+        "mongo_db": mongodb_settings.MONGO_DB_NAME,
+        "ocr_engine": ocr_settings.OCR_ENGINE,
         "ocr_engines_available": list_engines(),
-        "storage_backend": settings.STORAGE_BACKEND,
+        "storage_backend": storage_settings.STORAGE_BACKEND,
         "storage_backends_available": list_backends(),
-        "preprocessing_enabled": settings.PREPROCESS_ENABLED,
+        "preprocessing_enabled": ocr_settings.PREPROCESS_ENABLED,
         "cuda_available": torch.cuda.is_available(),
-        "embedding_dim": settings.EMBEDDING_DIM,
+        "embedding_dim": ml_settings.EMBEDDING_DIM,
     }

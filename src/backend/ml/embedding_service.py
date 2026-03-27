@@ -19,7 +19,7 @@ import torch
 from PIL import Image
 from torchvision import transforms  # type: ignore
 
-from src.backend.config import settings
+from src.backend.core.config import ml_settings
 from src.backend.ml.siamese_network import SiameseNetwork
 
 logger = logging.getLogger(__name__)
@@ -53,10 +53,10 @@ class EmbeddingService:
     def _load_model(self) -> None:
         """Load Siamese model from disk if checkpoint exists, else use untrained."""
         model = SiameseNetwork(
-            embedding_dim=settings.EMBEDDING_DIM,
+            embedding_dim=ml_settings.EMBEDDING_DIM,
             pretrained=True,
         )
-        model_path = settings.MODEL_PATH
+        model_path = ml_settings.MODEL_PATH
         if os.path.exists(model_path):
             try:
                 state_dict = torch.load(model_path, map_location=self.device)

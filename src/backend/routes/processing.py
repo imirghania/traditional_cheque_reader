@@ -13,31 +13,18 @@ Full pipeline:
 import logging
 import shutil
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Optional
+from uuid import uuid4
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
-from pydantic import BaseModel
 
+from src.backend.schemas.processing import ProcessingResponse
 from src.backend.services.cheque_service import ChequeService
-from src.backend.config import settings
+from src.backend.core.config import upload_settings
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/process", tags=["Processing"])
 service = ChequeService()
 
-
-class ProcessingResponse(BaseModel):
-    matched_template_id: Optional[str] = None
-    matched_template_filename: Optional[str] = None
-    matched_bank_id: Optional[str] = None
-    matched_bank_name: Optional[str] = None
-    similarity_score: Optional[float] = None
-    extracted_fields: Dict[str, str] = {}
-    # Preprocessing audit
-    preprocessing_steps: List[str] = []
-    preprocessing_skew_deg: float = 0.0
-    preprocessing_orientation: int = 0
-    processing_time_ms: Optional[float] = None
-    error: Optional[str] = None
 
 
 @router.post("/", response_model=ProcessingResponse)
@@ -103,9 +90,13 @@ async def process_cheque(
         "processing_time_ms": 487.3
         }
     """
-    upload_dir = Path(settings.UPLOADS_DIR)
+    upload_dir = Path(upload_settings.UPLOADS_DIR)
     upload_dir.mkdir(parents=True, exist_ok=True)
-    upload_path = upload_dir / file.filename
+    upload_path = (upload_dir / file.filename
+                if file.filename
+                else 
+                upload_dir / (uuid4().hex + ".jpg")
+                )
 
     try:
         with open(upload_path, "wb") as buf:

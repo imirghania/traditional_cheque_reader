@@ -27,8 +27,8 @@ import logging
 import numpy as np
 from PIL import Image
 
-from backend.ocr.base import BaseOCREngine
-from backend.ocr.registry import register_ocr_engine
+from src.backend.ocr.base import BaseOCREngine
+from src.backend.ocr.registry import register_ocr_engine
 
 logger = logging.getLogger(__name__)
 

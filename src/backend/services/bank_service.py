@@ -23,7 +23,7 @@ from typing import Optional
 
 from beanie import PydanticObjectId
 
-from src.backend.config import settings
+from src.backend.core.config import upload_settings
 from src.backend.models.cheque_template import Bank
 
 logger = logging.getLogger(__name__)
@@ -119,7 +119,7 @@ class BankService:
     def _bank_directory(self, bank_name: str) -> Path:
         """Return the Path for a bank's image directory."""
         safe_name = _sanitize_dirname(bank_name)
-        return Path(settings.TEMPLATES_DIR) / safe_name
+        return Path(upload_settings.TEMPLATES_DIR) / safe_name
 
     def get_bank_images(self, bank: Bank) -> list[str]:
         """

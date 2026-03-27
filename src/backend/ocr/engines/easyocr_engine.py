@@ -56,12 +56,12 @@ class EasyOCREngine(BaseOCREngine):
     def __init__(
         self,
         languages: List[str] | None = None,
-        gpu: bool = False,
+        gpu: bool = True,
         detail: int = 0,
     ) -> None:
         languages = languages or ["en"]
         try:
-            import easyocr
+            import easyocr # type: ignore[import]
 
             logger.info(
                 f"[EasyOCREngine] Initializing reader "

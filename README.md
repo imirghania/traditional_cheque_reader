@@ -1,4 +1,4 @@
-# 🏦 Bank Cheque OCR System
+# 🏦 Traditional Computer Vision Bank Cheque OCR System
 
 A production-grade end-to-end cheque processing system combining **Siamese Networks** for template matching and **OCR** for field extraction.
 
@@ -22,52 +22,6 @@ Return structured JSON with extracted fields
          │
          ▼
 Display in Streamlit UI
-```
-
----
-
-## 📂 Project Structure
-
-```
-cheque_ocr_system/
-│
-├── backend/
-│   ├── main.py              ← FastAPI app entry point
-│   ├── database.py          ← MongoDB async initialization (Beanie)
-│   ├── config.py            ← Pydantic settings (env vars)
-│   ├── models/
-│   │   ├── __init__.py
-│   │   └── cheque_template.py   ← Beanie document models
-│   ├── routes/
-│   │   ├── __init__.py
-│   │   ├── templates.py     ← Template CRUD endpoints
-│   │   └── processing.py    ← Cheque processing endpoint
-│   ├── services/
-│   │   ├── __init__.py
-│   │   └── cheque_service.py    ← Business logic / pipeline
-│   ├── ml/
-│   │   ├── __init__.py
-│   │   ├── siamese_network.py   ← PyTorch model + ContrastiveLoss
-│   │   └── embedding_service.py ← Embedding generation + matching
-│   └── ocr/
-│       ├── __init__.py
-│       ├── ocr_engine.py    ← OCR abstraction layer
-│       └── image_utils.py   ← Crop + preprocess helpers
-│
-├── frontend/
-│   └── app.py               ← Streamlit UI
-│
-├── training/
-│   ├── __init__.py
-│   └── train_siamese.py     ← Full training script
-│
-├── data/
-│   ├── templates/           ← Stored template images
-│   └── uploads/             ← Temporary upload directory
-│
-├── requirements.txt
-├── .env.example
-└── README.md
 ```
 
 ---
@@ -344,20 +298,7 @@ Where: Y=0 similar pair, Y=1 dissimilar pair, D = Euclidean distance
 
 ### OCR Abstraction
 
-The `BaseOCREngine` interface allows swapping between:
+The `BaseOCREngine` interface allows swapping between many defined OCR solutions like:
 
 - **Tesseract**: Best for printed text, fast, runs offline
 - **EasyOCR**: Better for handwriting, supports 80+ languages, larger model
-
----
-
-## 🐛 Troubleshooting
-
-| Problem                     | Solution                                                                  |
-| --------------------------- | ------------------------------------------------------------------------- |
-| `TesseractNotFoundError`    | `sudo apt-get install tesseract-ocr`                                      |
-| `Cannot connect to API`     | Ensure FastAPI running: `uvicorn backend.main:app --reload`               |
-| `No templates matched`      | Add templates first, or lower `similarity_threshold`                      |
-| `MongoDB connection failed` | Check `MONGO_URI` in `.env`, ensure MongoDB is running                    |
-| Low OCR accuracy            | Try `OCR_ENGINE=easyocr`, preprocess images, check annotation coordinates |
-| CUDA out of memory          | Set `BATCH_SIZE=8` in training config                                     |

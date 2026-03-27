@@ -29,7 +29,7 @@ from beanie import init_beanie
 
 from src.backend.models.cheque_template import ChequeTemplate
 from src.backend.ml.embedding_service import EmbeddingService
-from src.backend.config import settings
+from src.backend.core.config import mongodb_settings, ml_settings
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s | %(levelname)s | %(message)s")
@@ -39,16 +39,16 @@ logger = logging.getLogger(__name__)
 async def regenerate_all_embeddings():
     """Regenerate embeddings for all templates in MongoDB."""
     # Init DB
-    client = AsyncIOMotorClient(settings.MONGO_URI)
+    client = AsyncIOMotorClient(mongodb_settings.MONGO_URI)
     await init_beanie(
-        database=client[settings.MONGO_DB_NAME],
+        database=client[mongodb_settings.MONGO_DB_NAME],
         document_models=[ChequeTemplate],
     )
     logger.info("Connected to MongoDB")
 
     # Init embedding service (loads latest model)
     emb_service = EmbeddingService()
-    logger.info(f"Loaded model from {settings.MODEL_PATH}")
+    logger.info(f"Loaded model from {ml_settings.MODEL_PATH}")
 
     templates = await ChequeTemplate.find_all().to_list()
     logger.info(f"Found {len(templates)} templates to update")

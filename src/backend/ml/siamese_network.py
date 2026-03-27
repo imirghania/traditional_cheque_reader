@@ -5,29 +5,27 @@ HOW IT WORKS:
 -------------
 A Siamese network uses two identical CNN branches (shared weights) to encode
 two images into embedding vectors. During training, pairs of images are fed:
-  - "Positive" pairs: same cheque type  → embeddings should be CLOSE
-  - "Negative" pairs: different types   → embeddings should be FAR apart
+    - "Positive" pairs: same cheque type  → embeddings should be CLOSE
+    - "Negative" pairs: different types   → embeddings should be FAR apart
 
 Contrastive Loss penalizes the network when:
-  - Similar pairs have large distance
-  - Dissimilar pairs have small distance (below a margin)
+    - Similar pairs have large distance
+    - Dissimilar pairs have small distance (below a margin)
 
 For inference: a new cheque image is encoded once, then cosine similarity
 is computed against all stored template embeddings to find the best match.
 
 WHY COSINE SIMILARITY:
-  - Measures angular similarity (direction) not magnitude
-  - Range: [-1, 1] — easy to threshold
-  - More robust to L2 magnitude differences from lighting/scanner variation
+    - Measures angular similarity (direction) not magnitude
+    - Range: [-1, 1] — easy to threshold
+    - More robust to L2 magnitude differences from lighting/scanner variation
 """
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torchvision import models
-import logging
+from torchvision import models # type: ignore
 
-logger = logging.getLogger(__name__)
 
 
 class SiameseNetwork(nn.Module):
